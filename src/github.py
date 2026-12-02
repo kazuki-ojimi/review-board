@@ -2,12 +2,15 @@
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from datetime import date
 
+ACTIVITY_SEARCH_QUERY_PATH = Path(__file__).with_name("activity_search.graphql")
 ACTIVITY_QUERY_PATH = Path(__file__).with_name("activity.graphql")
 OPEN_PRS_QUERY_PATH = Path(__file__).with_name("open_prs.graphql")
 MERGED_PRS_QUERY_PATH = Path(__file__).with_name("merged_prs.graphql")
@@ -29,7 +32,20 @@ OTHERS_QUERY = (
 )
 MERGED_QUERY = "is:pr is:merged sort:updated-desc"
 
+ACTIVITY_SEARCHES = {
+    "authored": AUTHORED_QUERY,
+    "reviewed": REVIEWED_QUERY,
+    "requested": REQUESTED_QUERY,
+}
+
 ACTIVITY_LIMIT = 50
+# GitHub aborts a GraphQL request after about 10 s (HTTP 502). Measured 2026-12-03
+# with 23 pull requests: the three searches returning only IDs took 8.6 s in one
+# request and one search 3.6 s alone; the details took 8.4 s in one request and
+# 1.9-3.4 s per chunk of 8 with the three chunks sent at once. Remeasure if the
+# searches, PullRequestActivity or the number of parallel requests change.
+ACTIVITY_CHUNK_SIZE = 8
+ACTIVITY_MAX_PARALLEL_REQUESTS = 4
 OTHERS_LIMIT = 100
 MERGED_LIMIT = 100
 GH_TIMEOUT_SECONDS = 60
@@ -48,16 +64,22 @@ class GitHubError(Exception):
 
 
 def _graphql(
-    query_path: Path, variables: dict[str, str | int], required: set[str]
+    query_path: Path,
+    variables: dict[str, str | int | list[str]],
+    required: set[str],
 ) -> dict[str, Any]:
     command = ["gh", "api", "graphql", "-F", f"query=@{query_path}"]
     for key, value in variables.items():
+        if isinstance(value, list):
+            for item in value:
+                command += ["-f", f"{key}[]={item}"]
+            continue
         flag = "-F" if isinstance(value, int) else "-f"
         command += [flag, f"{key}={value}"]
     name = query_path.name
     try:
         # S603: argv list without a shell; values are constants, repository names,
-        # a date and integers.
+        # a date, integers and node IDs returned by GitHub.
         result = subprocess.run(  # noqa: S603
             command,
             capture_output=True,
@@ -162,19 +184,54 @@ def fetch_contributed_repos() -> dict[str, Any]:
     ]
 
 
+def _search_activity(query: str) -> dict[str, Any]:
+    return _graphql(
+        ACTIVITY_SEARCH_QUERY_PATH,
+        {"q": query, "limit": ACTIVITY_LIMIT},
+        {"viewer", "search"},
+    )
+
+
+def _fetch_pull_requests(ids: list[str]) -> list[dict[str, Any]]:
+    return _graphql(ACTIVITY_QUERY_PATH, {"ids": ids}, {"nodes"})["nodes"]
+
+
 def fetch_activity() -> dict[str, Any]:
     """Fetch the viewer's own pull requests, reviewed ones and ones awaiting their review.
 
-    :return: The ``data`` object of ``activity.graphql``.
-    :raises GitHubError: When the query fails (see :class:`GitHubError`).
+    Each search and each chunk of :data:`ACTIVITY_CHUNK_SIZE` pull requests is a
+    separate request, so that none of them reaches GitHub's request timeout.
+
+    :return: ``viewer`` and one ``search``-shaped object (``issueCount`` and
+        ``nodes`` of ``PullRequestActivity``) per key of :data:`ACTIVITY_SEARCHES`.
+    :raises GitHubError: When a query fails (see :class:`GitHubError`), including
+        when a pull request found by a search can no longer be read.
     """
-    return _graphql(
-        ACTIVITY_QUERY_PATH,
-        {
-            "authored": AUTHORED_QUERY,
-            "reviewed": REVIEWED_QUERY,
-            "requested": REQUESTED_QUERY,
-            "limit": ACTIVITY_LIMIT,
-        },
-        {"viewer", "authored", "reviewed", "requested"},
-    )
+    with ThreadPoolExecutor(max_workers=ACTIVITY_MAX_PARALLEL_REQUESTS) as pool:
+        futures = {
+            name: pool.submit(_search_activity, query)
+            for name, query in ACTIVITY_SEARCHES.items()
+        }
+        found = {name: future.result() for name, future in futures.items()}
+        ids = [
+            node["id"]
+            for data in found.values()
+            for node in data["search"]["nodes"]
+            if node
+        ]
+        chunks = [
+            list(chunk) for chunk in batched(ids, ACTIVITY_CHUNK_SIZE, strict=False)
+        ]
+        details = {
+            pr["id"]: pr
+            for nodes in pool.map(_fetch_pull_requests, chunks)
+            for pr in nodes
+        }
+    result: dict[str, Any] = {"viewer": found["authored"]["viewer"]}
+    for name, data in found.items():
+        search = data["search"]
+        result[name] = {
+            "issueCount": search["issueCount"],
+            "nodes": [details[node["id"]] for node in search["nodes"] if node],
+        }
+    return result

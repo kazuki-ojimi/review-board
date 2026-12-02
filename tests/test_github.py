@@ -32,7 +32,7 @@ def graphql_calls(monkeypatch):
 
     def fake(query_path, variables, required):
         calls.append((query_path.name, variables, required))
-        return {"search": {"issueCount": 1, "nodes": []}, "viewer": {}}
+        return {"search": {"issueCount": 1, "nodes": []}}
 
     monkeypatch.setattr(github, "_graphql", fake)
     return calls
@@ -52,22 +52,93 @@ def test_fetch_contributed_repos_returns_the_connection(monkeypatch):
     assert calls == [("contributed_repos.graphql", {}, {"viewer"})]
 
 
-def test_fetch_activity_sends_all_searches(graphql_calls):
+@pytest.fixture
+def activity_calls(monkeypatch):
+    """Fake GitHub with 3 authored, 7 reviewed and 1 requested pull requests."""
+    found = {
+        github.AUTHORED_QUERY: ["a0", "a1", "a2"],
+        github.REVIEWED_QUERY: [f"r{i}" for i in range(7)],
+        github.REQUESTED_QUERY: ["q0"],
+    }
+    calls = []
+
+    def fake(query_path, variables, required):
+        calls.append((query_path.name, variables, required))
+        if query_path.name == "activity_search.graphql":
+            ids = found[variables["q"]]
+            search = {"issueCount": len(ids) + 10, "nodes": [{"id": i} for i in ids]}
+            return {"viewer": {"login": "me"}, "search": search}
+        return {"nodes": [{"id": i, "number": i} for i in variables["ids"]]}
+
+    monkeypatch.setattr(github, "_graphql", fake)
+    return calls
+
+
+def test_fetch_activity_sends_each_search_separately(activity_calls):
     github.fetch_activity()
 
-    assert graphql_calls == [
-        (
-            "activity.graphql",
-            {
-                "authored": "is:pr is:open author:@me sort:updated-desc",
-                "reviewed": "is:pr is:open reviewed-by:@me -author:@me sort:updated-desc",
-                "requested": "is:pr is:open review-requested:@me -reviewed-by:@me"
-                " -author:@me sort:updated-desc",
-                "limit": 50,
-            },
-            {"viewer", "authored", "reviewed", "requested"},
-        )
-    ]
+    searches = [c for c in activity_calls if c[0] == "activity_search.graphql"]
+    assert sorted(c[1]["q"] for c in searches) == sorted(
+        [
+            "is:pr is:open author:@me sort:updated-desc",
+            "is:pr is:open reviewed-by:@me -author:@me sort:updated-desc",
+            (
+                "is:pr is:open review-requested:@me -reviewed-by:@me"
+                " -author:@me sort:updated-desc"
+            ),
+        ]
+    )
+    assert all(c[1]["limit"] == 50 for c in searches)
+    assert all(c[2] == {"viewer", "search"} for c in searches)
+
+
+def test_fetch_activity_loads_details_in_chunks(activity_calls):
+    github.fetch_activity()
+
+    details = [c for c in activity_calls if c[0] == "activity.graphql"]
+    assert sorted(len(c[1]["ids"]) for c in details) == [3, 8]
+    assert all(c[2] == {"nodes"} for c in details)
+
+
+def test_fetch_activity_puts_details_under_their_search(activity_calls):
+    data = github.fetch_activity()
+
+    assert data["viewer"] == {"login": "me"}
+    assert data["authored"] == {
+        "issueCount": 13,
+        "nodes": [{"id": i, "number": i} for i in ["a0", "a1", "a2"]],
+    }
+    assert data["reviewed"]["issueCount"] == 17
+    assert [n["id"] for n in data["reviewed"]["nodes"]] == [f"r{i}" for i in range(7)]
+    assert data["requested"]["nodes"] == [{"id": "q0", "number": "q0"}]
+
+
+def test_fetch_activity_skips_empty_search_nodes(monkeypatch):
+    def fake(query_path, variables, _required):
+        if query_path.name == "activity_search.graphql":
+            search = {"issueCount": 3, "nodes": [None, {}, {"id": "p"}]}
+            return {"viewer": {"login": "me"}, "search": search}
+        return {"nodes": [{"id": i} for i in variables["ids"]]}
+
+    monkeypatch.setattr(github, "_graphql", fake)
+
+    data = github.fetch_activity()
+
+    assert data["authored"]["nodes"] == [{"id": "p"}]
+
+
+def test_fetch_activity_fails_when_details_cannot_be_read(monkeypatch):
+    # GitHub answers an unreadable node ID with errors, which _graphql raises.
+    def fake(query_path, _variables, _required):
+        if query_path.name == "activity_search.graphql":
+            search = {"issueCount": 1, "nodes": [{"id": "gone"}]}
+            return {"viewer": {"login": "me"}, "search": search}
+        raise GitHubError(query_path.name, detail="Could not resolve to a node")
+
+    monkeypatch.setattr(github, "_graphql", fake)
+
+    with pytest.raises(GitHubError, match="Could not resolve"):
+        github.fetch_activity()
 
 
 @pytest.mark.parametrize(
@@ -152,6 +223,20 @@ def test_graphql_passes_ints_with_capital_f_and_strings_with_lowercase_f(monkeyp
         "limit=5",
     ]
     assert data == {"search": {}}
+
+
+def test_graphql_passes_lists_as_repeated_array_fields(monkeypatch):
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return _completed(stdout='{"data": {"nodes": []}}')
+
+    monkeypatch.setattr(github.subprocess, "run", run)
+
+    github._graphql(Path("q.graphql"), {"ids": ["A", "B"]}, {"nodes"})
+
+    assert commands[0][5:] == ["-f", "ids[]=A", "-f", "ids[]=B"]
 
 
 def test_graphql_timeout_raises_github_error(monkeypatch):

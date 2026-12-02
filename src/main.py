@@ -57,7 +57,7 @@ def _sort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def build_board(data: dict[str, Any]) -> dict[str, Any]:
-    """Turn the GraphQL ``data`` object into the payload served at ``/api/prs``.
+    """Turn the activity fetched from GitHub into the payload served at ``/api/prs``.
 
     :param data: Return value of :func:`github.fetch_activity`.
     :return: Rows for both tables and counts used to detect truncated searches.
