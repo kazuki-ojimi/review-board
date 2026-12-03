@@ -193,7 +193,7 @@ function renderAuthored(rows) {
 
 function renderReviewing(rows) {
   return table(["状態", "PR", "作者", "返信", "自分のスレッド (解決済み/全体)", "判定 (自分 / PR 全体)", "更新"], rows.map(r => `
-    <tr class="${rowClass(r)}">
+    <tr class="${rowClass(r)}"${r.myLastActivityAt ? ` data-my-last-activity-at="${esc(r.myLastActivityAt)}"` : ""}>
       <td>${statusCell(r, "返信あり", "返信待ち")}</td>
       <td>${prCell(r)}</td>
       ${authorCell(r)}

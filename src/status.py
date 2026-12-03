@@ -257,6 +257,37 @@ def my_decision(pr: dict[str, Any], viewer: str) -> str | None:
     return max(decisions, key=lambda r: _parse_time(r["submittedAt"]))["state"]
 
 
+def my_last_comment_or_review_at(pr: dict[str, Any], viewer: str) -> str | None:
+    """Return when the viewer last commented or reviewed on the pull request.
+
+    Submitted reviews count even with an empty body, comments in resolved
+    threads count, and commits and pending (unsubmitted) reviews do not.
+
+    :param pr: A ``PullRequestActivity`` node.
+    :param viewer: Login of the current user.
+    :return: An ISO 8601 time with its UTC offset, or ``None`` when there is
+        no such activity.
+    :raises ValueError: When a requested connection field is missing from ``pr``.
+    """
+    times = [
+        _parse_time(c["createdAt"])
+        for c in _nodes(pr, "comments")
+        if _login(c["author"]) == viewer
+    ]
+    times += [
+        _parse_time(r["submittedAt"])
+        for r in _nodes(pr, "reviews")
+        if _login(r["author"]) == viewer and r["submittedAt"] is not None
+    ]
+    times += [
+        _parse_time(c["createdAt"])
+        for t in _nodes(pr, "reviewThreads")
+        for c in _thread_comments(t)
+        if _login(c["author"]) == viewer
+    ]
+    return max(times).isoformat() if times else None
+
+
 def summarize_reviewing(
     pr: dict[str, Any], viewer: str, *, requested: bool = False
 ) -> dict[str, Any]:
@@ -305,6 +336,7 @@ def summarize_reviewing(
         "myDecision": decision,
         "myThreads": len(my_threads),
         "myThreadsResolved": sum(1 for t in my_threads if t["isResolved"]),
+        "myLastActivityAt": my_last_comment_or_review_at(pr, viewer),
         "reviewRequested": requested,
         "needsAction": (bool(replies) or requested)
         and not pr["isDraft"]

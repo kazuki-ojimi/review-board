@@ -2,6 +2,7 @@ import pytest
 
 from status import (
     my_decision,
+    my_last_comment_or_review_at,
     summarize_authored,
     summarize_merged,
     summarize_others,
@@ -574,6 +575,70 @@ class TestSummarizeReviewing:
         pr = _pr(author=AUTHOR, threads=[thread])
 
         assert summarize_reviewing(pr, ME)["myThreads"] == 0
+
+    def test_my_last_activity_at(self):
+        pr = _pr(
+            author=AUTHOR,
+            reviews=[_review(ME, "2026-11-02T00:00:00Z", state="CHANGES_REQUESTED")],
+            comments=[_comment(AUTHOR, "2026-11-04T00:00:00Z")],
+        )
+
+        row = summarize_reviewing(pr, ME)
+
+        assert row["myLastActivityAt"] == "2026-11-02T00:00:00+00:00"
+
+
+class TestMyLastCommentOrReviewAt:
+    @pytest.mark.parametrize(
+        "pr",
+        [
+            _pr(author=AUTHOR, comments=[_comment(ME, "2026-11-03T00:00:00Z")]),
+            # An empty COMMENTED review still marks when the viewer submitted it.
+            _pr(author=AUTHOR, reviews=[_review(ME, "2026-11-03T00:00:00Z")]),
+            _pr(
+                author=AUTHOR,
+                threads=[_thread(_comment(ME, "2026-11-03T00:00:00Z"), resolved=True)],
+            ),
+        ],
+    )
+    def test_each_kind_of_activity_counts(self, pr):
+        assert my_last_comment_or_review_at(pr, ME) == "2026-11-03T00:00:00+00:00"
+
+    def test_latest_of_mine_is_used(self):
+        pr = _pr(
+            author=AUTHOR,
+            reviews=[_review(ME, "2026-11-04T00:00:00Z", state="APPROVED")],
+            comments=[
+                _comment(ME, "2026-11-02T00:00:00Z"),
+                _comment(AUTHOR, "2026-11-05T00:00:00Z"),
+            ],
+            threads=[_thread(_comment(ME, "2026-11-03T00:00:00Z"))],
+        )
+
+        assert my_last_comment_or_review_at(pr, ME) == "2026-11-04T00:00:00+00:00"
+
+    @pytest.mark.parametrize(
+        "pr",
+        [
+            _pr(author=AUTHOR),
+            _pr(author=AUTHOR, commits=[_commit(ME, "2026-11-03T00:00:00Z")]),
+            _pr(author=AUTHOR, reviews=[_review(ME, None, state="PENDING")]),
+            _pr(
+                author=AUTHOR,
+                threads=[
+                    _thread(_comment(ME, "2026-11-03T00:00:00Z", state="PENDING"))
+                ],
+            ),
+            _pr(author=AUTHOR, comments=[_comment("bob", "2026-11-03T00:00:00Z")]),
+            _pr(author=AUTHOR, reviews=[_review("bob", "2026-11-03T00:00:00Z")]),
+            _pr(
+                author=AUTHOR,
+                threads=[_thread(_comment("bob", "2026-11-03T00:00:00Z"))],
+            ),
+        ],
+    )
+    def test_none_without_my_submitted_comment_or_review(self, pr):
+        assert my_last_comment_or_review_at(pr, ME) is None
 
 
 @pytest.mark.parametrize(
