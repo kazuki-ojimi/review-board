@@ -3,6 +3,7 @@ import pytest
 from status import (
     my_decision,
     my_last_comment_or_review_at,
+    reviewer_decisions,
     summarize_authored,
     summarize_merged,
     summarize_others,
@@ -13,8 +14,8 @@ ME = "me"
 AUTHOR = "alice"
 
 
-def _user(login):
-    return {"login": login} if login else None
+def _user(login, **fields):
+    return {"login": login, **fields} if login else None
 
 
 def _reactions(reacted):
@@ -38,9 +39,10 @@ def _comment(login, at, *, reacted=(), state=None):
     return comment
 
 
-def _review(login, at, *, state="COMMENTED", body="", reacted=()):
+def _review(login, at, *, state="COMMENTED", body="", reacted=(), typename="User"):
     return {
-        "author": _user(login),
+        # Only review authors carry __typename in activity.graphql.
+        "author": _user(login, __typename=typename),
         "submittedAt": at,
         "state": state,
         "body": body,
@@ -678,6 +680,102 @@ class TestMyLastCommentOrReviewAt:
 )
 def test_my_decision(reviews, expected):
     assert my_decision(_pr(author=AUTHOR, reviews=reviews), ME) == expected
+
+
+class TestReviewerDecisions:
+    def test_people_and_bots_are_told_apart(self):
+        pr = _pr(
+            author=ME,
+            reviews=[
+                _review(
+                    "bot", "2026-11-02T00:00:00Z", state="APPROVED", typename="Bot"
+                ),
+                _review("bob", "2026-11-03T00:00:00Z", state="APPROVED"),
+            ],
+        )
+
+        assert summarize_authored(pr, ME)["reviewerDecisions"] == [
+            {"login": "bot", "isBot": True, "state": "APPROVED"},
+            {"login": "bob", "isBot": False, "state": "APPROVED"},
+        ]
+
+    @pytest.mark.parametrize(
+        ("later_state", "expected"),
+        [
+            ("APPROVED", ["APPROVED"]),
+            ("COMMENTED", ["CHANGES_REQUESTED"]),
+            ("DISMISSED", []),
+        ],
+    )
+    def test_latest_decision_of_a_reviewer_is_used(self, later_state, expected):
+        pr = _pr(
+            author=ME,
+            reviews=[
+                _review("bob", "2026-11-02T00:00:00Z", state="CHANGES_REQUESTED"),
+                _review("bob", "2026-11-03T00:00:00Z", state=later_state),
+            ],
+        )
+
+        assert [d["state"] for d in reviewer_decisions(pr)] == expected
+
+    def test_deleted_reviewer_is_kept(self):
+        pr = _pr(
+            author=ME,
+            reviews=[_review(None, "2026-11-02T00:00:00Z", state="APPROVED")],
+        )
+
+        assert reviewer_decisions(pr) == [
+            {"login": "(unknown user)", "isBot": False, "state": "APPROVED"}
+        ]
+
+
+class TestApproved:
+    @pytest.mark.parametrize(
+        ("reviewers", "expected"),
+        [
+            ([], False),
+            ([("User", "APPROVED")], True),
+            ([("Bot", "APPROVED")], False),
+            ([("User", "APPROVED"), ("Bot", "APPROVED")], True),
+            ([("User", "APPROVED"), ("Bot", "CHANGES_REQUESTED")], False),
+            ([("User", "APPROVED"), ("User", "CHANGES_REQUESTED")], False),
+        ],
+    )
+    def test_without_overall_decision(self, reviewers, expected):
+        reviews = [
+            _review(f"r{i}", "2026-11-02T00:00:00Z", state=state, typename=typename)
+            for i, (typename, state) in enumerate(reviewers)
+        ]
+
+        row = summarize_authored(_pr(author=ME, reviews=reviews), ME)
+
+        assert row["approved"] is expected
+
+    @pytest.mark.parametrize(
+        ("decision", "review_state", "expected"),
+        [
+            ("APPROVED", "CHANGES_REQUESTED", True),
+            ("REVIEW_REQUIRED", "APPROVED", False),
+            ("CHANGES_REQUESTED", "APPROVED", False),
+        ],
+    )
+    def test_overall_decision_takes_precedence(self, decision, review_state, expected):
+        pr = _pr(
+            author=ME,
+            reviews=[_review("bob", "2026-11-02T00:00:00Z", state=review_state)],
+        )
+        pr["reviewDecision"] = decision
+
+        assert summarize_authored(pr, ME)["approved"] is expected
+
+    def test_draft_is_never_approved(self):
+        pr = _pr(
+            author=ME,
+            reviews=[_review("bob", "2026-11-02T00:00:00Z", state="APPROVED")],
+            draft=True,
+        )
+
+        assert summarize_authored(pr, ME)["approved"] is False
 
 
 def _open_pr(number, *, draft=False, committed=None):

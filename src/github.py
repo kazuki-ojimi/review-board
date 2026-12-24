@@ -41,9 +41,11 @@ ACTIVITY_SEARCHES = {
 ACTIVITY_LIMIT = 50
 # GitHub aborts a GraphQL request after about 10 s (HTTP 502). Measured 2026-12-03
 # with 23 pull requests: the three searches returning only IDs took 8.6 s in one
-# request and one search 3.6 s alone; the details took 8.4 s in one request and
-# 1.9-3.4 s per chunk of 8 with the three chunks sent at once. Remeasure if the
-# searches, PullRequestActivity or the number of parallel requests change.
+# request and one search 3.6 s alone; the details took 8.4 s in one request.
+# Measured 2026-12-24 with 30 pull requests: the details took 2.0-4.4 s per chunk
+# of 8 with the four chunks sent at once, and fetch_activity 4.5-5.9 s in total.
+# Remeasure if the searches, PullRequestActivity or the number of parallel
+# requests change.
 ACTIVITY_CHUNK_SIZE = 8
 ACTIVITY_MAX_PARALLEL_REQUESTS = 4
 OTHERS_LIMIT = 100

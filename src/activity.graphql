@@ -32,6 +32,7 @@ fragment PullRequestActivity on PullRequest {
   reviews(last: 50) {
     nodes {
       author {
+        __typename
         login
       }
       state

@@ -8,6 +8,7 @@ from typing import Any
 _DECISION_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 # Reactions that mean "looking at it" rather than "handled".
 _NON_ACK_REACTIONS = frozenset({"EYES"})
+_UNKNOWN_USER = "(unknown user)"
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,7 @@ def _summarize_new(events: list[Event]) -> dict[str, Any]:
     return {
         "newCount": len(events),
         # No login: a deleted account, or a commit author without a GitHub account.
-        "newActors": sorted({e.actor or "(unknown user)" for e in events}),
+        "newActors": sorted({e.actor or _UNKNOWN_USER for e in events}),
         "lastNewAt": max(e.at for e in events).isoformat() if events else None,
     }
 
@@ -157,6 +158,50 @@ def _is_answered(comments: list[dict[str, Any]], viewer: str) -> bool:
     return _login(last["author"]) == viewer or _acknowledged(last)
 
 
+def _latest_decisions(pr: dict[str, Any]) -> dict[str | None, dict[str, Any]]:
+    decisions = [
+        r
+        for r in _nodes(pr, "reviews")
+        if r["submittedAt"] is not None and r["state"] in _DECISION_STATES
+    ]
+    decisions.sort(key=lambda r: _parse_time(r["submittedAt"]))
+    return {_login(r["author"]): r for r in decisions}
+
+
+def reviewer_decisions(pr: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the decision each reviewer currently holds on the pull request.
+
+    GitHub leaves ``reviewDecision`` null on an approved pull request when the
+    base branch does not require approvals (observed 2026-12-24), so this is
+    derived from the reviews.
+    Reviewers whose latest decision was dismissed are left out.
+
+    :param pr: A ``PullRequestActivity`` node.
+    :return: ``login``, ``isBot`` and ``state`` (``APPROVED`` or
+        ``CHANGES_REQUESTED``) per reviewer.
+    :raises ValueError: When a requested connection field is missing from ``pr``.
+    """
+    return [
+        {
+            "login": login or _UNKNOWN_USER,
+            "isBot": login is not None and review["author"]["__typename"] == "Bot",
+            "state": review["state"],
+        }
+        for login, review in _latest_decisions(pr).items()
+        if review["state"] != "DISMISSED"
+    ]
+
+
+def _is_approved(pr: dict[str, Any], decisions: list[dict[str, Any]]) -> bool:
+    if pr["reviewDecision"]:
+        return pr["reviewDecision"] == "APPROVED"
+    # Without GitHub's overall decision, a bot's approval alone does not count,
+    # but its change request does.
+    return any(not d["isBot"] for d in decisions) and all(
+        d["state"] == "APPROVED" for d in decisions
+    )
+
+
 def summarize_authored(pr: dict[str, Any], viewer: str) -> dict[str, Any]:
     """Summarize a pull request opened by the viewer.
 
@@ -171,6 +216,9 @@ def summarize_authored(pr: dict[str, Any], viewer: str) -> dict[str, Any]:
     A non-draft pull request needs action when there is anything new or an
     unresolved review thread whose latest comment is neither the viewer's nor
     acknowledged.
+    A non-draft pull request is approved when GitHub's overall decision says so
+    or, without one, when a person approved it and no reviewer, bots included,
+    still requests changes.
 
     :param pr: A ``PullRequestActivity`` node.
     :param viewer: Login of the current user.
@@ -182,9 +230,12 @@ def summarize_authored(pr: dict[str, Any], viewer: str) -> dict[str, Any]:
     new = [e for e in events if e.actor != viewer and not e.resolved and e.at > since]
     open_threads = _open_threads(pr)
     unanswered = sum(1 for t in open_threads if not _is_answered(t, viewer))
+    decisions = reviewer_decisions(pr)
     return {
         **_base_row(pr),
         **_summarize_new(new),
+        "reviewerDecisions": decisions,
+        "approved": _is_approved(pr, decisions) and not pr["isDraft"],
         "unresolvedThreads": len(open_threads),
         "unansweredThreads": unanswered,
         "needsAction": (bool(new) or unanswered > 0) and not pr["isDraft"],
@@ -245,16 +296,8 @@ def my_decision(pr: dict[str, Any], viewer: str) -> str | None:
     :return: ``APPROVED``, ``CHANGES_REQUESTED``, ``DISMISSED`` or ``None``.
     :raises ValueError: When a requested connection field is missing from ``pr``.
     """
-    decisions = [
-        r
-        for r in _nodes(pr, "reviews")
-        if _login(r["author"]) == viewer
-        and r["submittedAt"] is not None
-        and r["state"] in _DECISION_STATES
-    ]
-    if not decisions:
-        return None
-    return max(decisions, key=lambda r: _parse_time(r["submittedAt"]))["state"]
+    review = _latest_decisions(pr).get(viewer)
+    return review["state"] if review else None
 
 
 def my_last_comment_or_review_at(pr: dict[str, Any], viewer: str) -> str | None:

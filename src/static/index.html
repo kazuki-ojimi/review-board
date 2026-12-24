@@ -53,6 +53,8 @@
   .toggle { display: inline-block; margin-bottom: 8px; cursor: pointer; }
   .badge.draft { border: 1px dashed var(--muted); color: var(--muted); }
   .badge.approved { background: var(--ok-bg); color: var(--ok); font-weight: 600; }
+  tr.approved td { background: var(--ok-bg); }
+  tr.approved .badge.approved { background: var(--ok); color: var(--card); }
   tr.muted td { background: var(--muted-row); }
   tr.muted td:not(:first-child) { opacity: .6; }
   td.done { color: var(--ok); }
@@ -115,6 +117,26 @@ const DECISION = { APPROVED: "承認", CHANGES_REQUESTED: "変更要求", REVIEW
 
 function decisionLabel(value) {
   return esc(DECISION[value] ?? "-");
+}
+
+function reviewersLabel(decisions) {
+  return ["CHANGES_REQUESTED", "APPROVED"].flatMap(state => {
+    const logins = decisions.filter(d => d.state === state).map(d => esc(d.login));
+    return logins.length ? [`<span class="num">${decisionLabel(state)}</span> (${logins.join(", ")})`] : [];
+  }).join("<br>");
+}
+
+// An approved PR has no overall decision when the base branch does not require approvals.
+function authoredDecisionCell(r) {
+  if (r.reviewDecision) return `<span class="num">${decisionLabel(r.reviewDecision)}</span>`;
+  const humans = reviewersLabel(r.reviewerDecisions.filter(d => !d.isBot));
+  const bots = reviewersLabel(r.reviewerDecisions.filter(d => d.isBot));
+  return (humans || "-") + (bots ? `<div class="meta">bot: ${bots}</div>` : "");
+}
+
+function authoredStatusCell(r) {
+  if (r.approved && !isAction(r)) return '<span class="badge approved">承認済み</span>';
+  return statusCell(r, "要対応", "待ち");
 }
 
 function esc(s) {
@@ -181,12 +203,12 @@ function table(headers, rows) {
 
 function renderAuthored(rows) {
   return table(["状態", "PR", "新規コメント", "スレッド (未返信/未解決)", "判定", "更新"], rows.map(r => `
-    <tr class="${rowClass(r)}">
-      <td>${statusCell(r, "要対応", "待ち")}</td>
+    <tr class="${rowClass(r)}${r.approved ? " approved" : ""}">
+      <td>${authoredStatusCell(r)}</td>
       <td>${prCell(r)}</td>
       <td>${activityCell(r)}</td>
       <td class="num">${r.unresolvedThreads ? `${r.unansweredThreads} / ${r.unresolvedThreads}` : '<span class="meta">-</span>'}</td>
-      <td class="num">${decisionLabel(r.reviewDecision)}</td>
+      <td>${authoredDecisionCell(r)}</td>
       <td class="num meta">${esc(ago(r.updatedAt))}</td>
     </tr>`));
 }
